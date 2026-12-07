@@ -24,4 +24,4 @@ Complex software tasks rarely fit one monolithic prompt, yet opening and babysit
 
 ## Support the Tools That Make This Possible
 
-Support the upstream open-source ecosystem via thanks.dev, and see workspace `CONTRIBUTING.md` and `DEPENDENCIES.md` once published for contribution and dependency funding details.
+Support the upstream open-source ecosystem via [thanks.dev](https://thanks.dev). See [`CONTRIBUTING.md`](CONTRIBUTING.md) for development setup and [`DEPENDENCIES.md`](DEPENDENCIES.md) for the dependency inventory.

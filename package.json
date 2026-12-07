@@ -20,7 +20,9 @@
     "resources",
     "examples",
     "wiki",
-    "README.md"
+    "README.md",
+    "CONTRIBUTING.md",
+    "DEPENDENCIES.md"
   ],
   "main": "./dist/index.js",
   "publishConfig": {
