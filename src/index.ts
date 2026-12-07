@@ -1,0 +1,43 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerTeamCommand } from "./commands.ts";
+import { TeamRuntimeController } from "./hooks.ts";
+import { registerTeamRenderers } from "./ui.ts";
+
+export default function teamExtension(pi: ExtensionAPI): void {
+  const controller = new TeamRuntimeController(pi);
+
+  if (!controller.isWorkerMode) {
+    registerTeamRenderers(pi);
+    registerTeamCommand(pi, controller);
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    await controller.onSessionStart(ctx);
+  });
+
+  pi.on("resources_discover", (_event, ctx) => {
+    return controller.onResourcesDiscover(ctx);
+  });
+
+  pi.on("input", async (event) => {
+    if (event.source !== "extension") {
+      controller.onHumanInput();
+    }
+  });
+
+  pi.on("before_agent_start", async (event, ctx) => {
+    controller.onBeforeAgentStart(event, ctx);
+  });
+
+  pi.on("agent_before_settle", async (event, ctx) => {
+    return controller.onAgentBeforeSettle(event.entries, ctx);
+  });
+
+  pi.on("agent_settled", async (event, ctx) => {
+    controller.onAgentSettled(event.aborted, ctx);
+  });
+
+  pi.on("session_shutdown", async (_event, ctx) => {
+    await controller.onSessionShutdown(ctx);
+  });
+}

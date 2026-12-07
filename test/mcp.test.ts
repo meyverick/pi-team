@@ -1,0 +1,341 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { ConversationStore } from "../src/conversations.ts";
+import {
+  createTeamMcpServer,
+  type LiveAgentSnapshot,
+  type MessageCreatedEvent,
+  type TeamSessionRole,
+} from "../src/mcp.ts";
+
+const tempDirs: string[] = [];
+const openClosers: (() => Promise<void>)[] = [];
+
+function makeProject(): string {
+  const dir = mkdtempSync(join(tmpdir(), "pi-team-mcp-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (openClosers.length > 0) {
+    const close = openClosers.pop();
+    if (close) await close();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function createHarness(projectDir: string) {
+  const conversations = new ConversationStore();
+  const live = new Map<string, LiveAgentSnapshot>([
+    ["main", { handle: "main", role: "main", activity: "idle" }],
+  ]);
+  const events: MessageCreatedEvent[] = [];
+
+  const connectClient = async (handle: string, role: TeamSessionRole) => {
+    const server = createTeamMcpServer(role, {
+      projectDir,
+      conversations,
+      resolveCaller: () => (live.has(handle) ? { handle, role } : undefined),
+      listLiveAgents: () => live,
+      spawnWorker: async (persona) => {
+        const sessionFile = join(projectDir, `${persona.slug}.jsonl`);
+        live.set(persona.slug, {
+          handle: persona.slug,
+          role: "worker",
+          activity: "idle",
+          sessionFile,
+        });
+        return {
+          handle: persona.slug,
+          status: "online",
+          sessionFile,
+          model: persona.metadata.model,
+          thinking: persona.metadata.thinking,
+        };
+      },
+      despawnWorker: async (target) => {
+        live.delete(target);
+      },
+      onMessageCreated: (event) => {
+        events.push(event);
+      },
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: `test-${handle}`, version: "0.1.0" });
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    openClosers.push(async () => {
+      await client.close();
+      await server.close();
+    });
+    return client;
+  };
+
+  return { conversations, live, events, connectClient };
+}
+
+describe("unified team MCP server", () => {
+  test("exposes 6 tools to main and 4 non-lifecycle tools to workers, enforcing role permissions", async () => {
+    const projectDir = makeProject();
+    const agentsDir = join(projectDir, ".agents");
+    mkdirSync(join(agentsDir, "backend", "skills", "db-migrate"), { recursive: true });
+    mkdirSync(join(agentsDir, "frontend"), { recursive: true });
+    mkdirSync(join(agentsDir, "broken"), { recursive: true });
+
+    const secretBody = "PRIVATE_BACKEND_PROMPT_BODY_DO_NOT_LEAK";
+    writeFileSync(
+      join(agentsDir, "backend", "AGENTS.md"),
+      [
+        "---",
+        "name: backend-api",
+        "description: Owns REST APIs and database migrations.",
+        "metadata:",
+        "  model: anthropic/claude-sonnet-4-5",
+        "  thinking: xhigh",
+        "---",
+        "",
+        secretBody,
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(agentsDir, "backend", "skills", "db-migrate", "SKILL.md"),
+      "---\nname: db-migrate\ndescription: Run schema migrations safely.\n---\n# Migration\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(agentsDir, "frontend", "AGENTS.md"),
+      "---\nname: frontend-ui\ndescription: Owns React UI and styling.\n---\n# Frontend\n",
+      "utf8",
+    );
+    writeFileSync(join(agentsDir, "broken", "AGENTS.md"), "---\nname: broken\n---\n# Missing desc\n", "utf8");
+
+    const harness = createHarness(projectDir);
+    const mainClient = await harness.connectClient("main", "main");
+
+    const mainTools = await mainClient.listTools();
+    expect(mainTools.tools.map((t) => t.name).sort()).toEqual([
+      "despawn_agent",
+      "get_agent_profile",
+      "list_agents",
+      "read_messages",
+      "send_message",
+      "spawn_agent",
+    ]);
+
+    // Initial list_agents shows main online and catalog agents not_spawned + diagnostics
+    const initialList = await mainClient.callTool({ name: "list_agents", arguments: {} });
+    expect(initialList.isError).toBeUndefined();
+    expect(initialList.structuredContent).toEqual({
+      self: "main",
+      agents: [
+        {
+          slug: "main",
+          name: "main",
+          role: "Main foreground Pi coordinator session.",
+          skills: [],
+          metadata: {},
+          status: "online",
+          activity: "idle",
+          is_self: true,
+        },
+        {
+          slug: "backend",
+          name: "backend-api",
+          role: "Owns REST APIs and database migrations.",
+          skills: ["db-migrate"],
+          metadata: { model: "anthropic/claude-sonnet-4-5", thinking: "xhigh" },
+          status: "not_spawned",
+          is_self: false,
+        },
+        {
+          slug: "frontend",
+          name: "frontend-ui",
+          role: "Owns React UI and styling.",
+          skills: [],
+          metadata: {},
+          status: "not_spawned",
+          is_self: false,
+        },
+      ],
+      diagnostics: [
+        {
+          slug: "broken",
+          errors: ["frontmatter 'description' is required"],
+        },
+      ],
+    });
+
+    // Messaging an unspawned specialist fails fast directing caller to spawn_agent
+    const preSpawnMsg = await mainClient.callTool({
+      name: "send_message",
+      arguments: { to: ["backend"], body: "Apply plan" },
+    });
+    expect(preSpawnMsg.isError).toBe(true);
+    expect((preSpawnMsg.content as { text?: string }[])[0]?.text).toContain(
+      'Call spawn_agent("backend") first',
+    );
+
+    // Spawn backend
+    const spawned = await mainClient.callTool({
+      name: "spawn_agent",
+      arguments: { slug: "backend" },
+    });
+    expect(spawned.isError).toBeUndefined();
+    expect(spawned.structuredContent).toMatchObject({
+      handle: "backend",
+      status: "online",
+      model: "anthropic/claude-sonnet-4-5",
+      thinking: "xhigh",
+    });
+
+    // Duplicate spawn is rejected
+    const dupSpawn = await mainClient.callTool({
+      name: "spawn_agent",
+      arguments: { slug: "backend" },
+    });
+    expect(dupSpawn.isError).toBe(true);
+    expect(JSON.stringify(dupSpawn.content)).toContain("already running");
+
+    // Connect worker client and confirm spawn_agent / despawn_agent are hidden and rejected
+    const backendClient = await harness.connectClient("backend", "worker");
+    const workerTools = await backendClient.listTools();
+    expect(workerTools.tools.map((t) => t.name).sort()).toEqual([
+      "get_agent_profile",
+      "list_agents",
+      "read_messages",
+      "send_message",
+    ]);
+
+    const illegalSpawn = await backendClient
+      .callTool({ name: "spawn_agent", arguments: { slug: "frontend" } })
+      .catch((err: unknown) => ({ isError: true, error: String(err) }));
+    expect(illegalSpawn.isError).toBe(true);
+
+    // Profile omits private AGENTS.md body and marks is_self accurately
+    const profile = await backendClient.callTool({
+      name: "get_agent_profile",
+      arguments: { slug: "backend" },
+    });
+    expect(profile.isError).toBeUndefined();
+    expect(profile.structuredContent).toEqual({
+      slug: "backend",
+      name: "backend-api",
+      role: "Owns REST APIs and database migrations.",
+      metadata: { model: "anthropic/claude-sonnet-4-5", thinking: "xhigh" },
+      status: "online",
+      activity: "idle",
+      is_self: true,
+      skills: [{ name: "db-migrate", description: "Run schema migrations safely." }],
+    });
+    expect(JSON.stringify(profile)).not.toContain(secretBody);
+
+    // Two-way async conversation between main and backend
+    const sent = await mainClient.callTool({
+      name: "send_message",
+      arguments: { to: ["backend"], topic: "apply-plan", body: "Please run migration." },
+    });
+    expect(sent.isError).toBeUndefined();
+    expect(harness.events).toHaveLength(1);
+    expect(harness.events[0]).toEqual({
+      conversation: "apply-plan",
+      sender: "main",
+      messageId: 1,
+      participants: ["main", "backend"],
+    });
+
+    const inbox = await backendClient.callTool({ name: "read_messages", arguments: {} });
+    expect(inbox.structuredContent).toMatchObject({
+      conversations: [
+        {
+          conversation: "apply-plan",
+          participants: ["main", "backend"],
+          message_count: 1,
+          unread_count: 1,
+        },
+      ],
+    });
+
+    const read = await backendClient.callTool({
+      name: "read_messages",
+      arguments: { conversation: "apply-plan" },
+    });
+    expect(read.isError).toBeUndefined();
+    expect(JSON.stringify(read.content)).toContain("Please run migration.");
+
+    const reply = await backendClient.callTool({
+      name: "send_message",
+      arguments: { to: ["main"], topic: "apply-plan", body: "Migration applied cleanly." },
+    });
+    expect(reply.isError).toBeUndefined();
+    // Sender identity comes strictly from backendClient session
+    expect(harness.events[1]?.sender).toBe("backend");
+
+    // Spawning an agent with invalid frontmatter fails cleanly without launching a worker
+    const brokenSpawn = await mainClient.callTool({
+      name: "spawn_agent",
+      arguments: { slug: "broken" },
+    });
+    expect(brokenSpawn.isError).toBe(true);
+    expect(JSON.stringify(brokenSpawn.content)).toContain("'description' is required");
+    expect(harness.live.has("broken")).toBe(false);
+
+    // Despawn backend
+    const despawned = await mainClient.callTool({
+      name: "despawn_agent",
+      arguments: { handle: "backend" },
+    });
+    expect(despawned.isError).toBeUndefined();
+    expect(despawned.structuredContent).toEqual({ handle: "backend", status: "not_spawned" });
+  });
+
+  test("handles missing .agents/ directory and validates invalid slugs/handles cleanly", async () => {
+    const projectDir = makeProject();
+    const harness = createHarness(projectDir);
+    const mainClient = await harness.connectClient("main", "main");
+
+    const listed = await mainClient.callTool({ name: "list_agents", arguments: {} });
+    expect(listed.structuredContent).toEqual({
+      self: "main",
+      agents: [
+        {
+          slug: "main",
+          name: "main",
+          role: "Main foreground Pi coordinator session.",
+          skills: [],
+          metadata: {},
+          status: "online",
+          activity: "idle",
+          is_self: true,
+        },
+      ],
+      diagnostics: [],
+    });
+
+    for (const badSlug of ["ghost", "../outside", "main"]) {
+      const res = await mainClient.callTool({ name: "spawn_agent", arguments: { slug: badSlug } });
+      expect(res.isError).toBe(true);
+    }
+
+    for (const badDespawn of ["main", "ghost"]) {
+      const res = await mainClient.callTool({ name: "despawn_agent", arguments: { handle: badDespawn } });
+      expect(res.isError).toBe(true);
+    }
+
+    const unknownMsg = await mainClient.callTool({
+      name: "send_message",
+      arguments: { to: ["ghost"], body: "Hello?" },
+    });
+    expect(unknownMsg.isError).toBe(true);
+    expect(JSON.stringify(unknownMsg.content)).toContain("Unknown recipient");
+  });
+});
