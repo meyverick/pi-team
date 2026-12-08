@@ -4,6 +4,12 @@ import { TeamRuntimeController } from "./hooks.ts";
 import { registerTeamRenderers } from "./ui.ts";
 
 export default function teamExtension(pi: ExtensionAPI): void {
+  pi.registerFlag("lead", {
+    description: "Run as the lead coordinator persona",
+    type: "boolean",
+    default: false,
+  });
+
   const controller = new TeamRuntimeController(pi);
 
   if (!controller.isWorkerMode) {

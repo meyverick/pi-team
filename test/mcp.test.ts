@@ -339,3 +339,192 @@ describe("unified team MCP server", () => {
     expect(JSON.stringify(unknownMsg.content)).toContain("Unknown recipient");
   });
 });
+
+describe("foreground lead persona alias and guards", () => {
+  test("spawn lead is rejected, roster annotates foreground, active row is self, and main resolves to lead", async () => {
+    const projectDir = makeProject();
+    const { anonymousForeground } = await import("../src/roster.ts");
+    const foreground = {
+      ...anonymousForeground(),
+      handle: "lead",
+      role: "Test lead role",
+    };
+    const harness = createHarness(projectDir);
+    // Seed live map with lead foreground online
+    harness.live.clear();
+    harness.live.set("lead", { handle: "lead", role: "main", activity: "idle" });
+    harness.live.set("backend", { handle: "backend", role: "worker", activity: "idle" });
+    const { createTeamMcpServer: createServer } = await import("../src/mcp.ts");
+    const { Client: McpClient } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { InMemoryTransport: Pair } = await import("@modelcontextprotocol/sdk/inMemory.js");
+    let currentCaller: { handle: string; role: "main" | "worker" } = { handle: "lead", role: "main" };
+    const server = createServer("main", {
+      projectDir,
+      foreground,
+      conversations: harness.conversations,
+      resolveCaller: () => currentCaller,
+      listLiveAgents: () => harness.live,
+      spawnWorker: async (persona) => {
+        harness.live.set(persona.slug, { handle: persona.slug, role: "worker", activity: "idle" });
+        return { handle: persona.slug, status: "online" as const };
+      },
+      despawnWorker: async (target) => {
+        harness.live.delete(target);
+      },
+      onMessageCreated: (event) => {
+        harness.events.push(event);
+      },
+    });
+    const [ct, st] = Pair.createLinkedPair();
+    const client = new McpClient({ name: "lead-test", version: "0.1.0" });
+    await server.connect(st);
+    await client.connect(ct);
+    try {
+      const spawnLead = await client.callTool({ name: "spawn_agent", arguments: { slug: "lead" } });
+      expect(spawnLead.isError).toBe(true);
+      expect(JSON.stringify(spawnLead.content)).toContain("pi --lead");
+
+      const listed = await client.callTool({ name: "list_agents", arguments: {} });
+      const structured = listed.structuredContent as {
+        agents: { slug: string; is_self: boolean; launch?: string }[];
+      };
+      expect(structured.agents[0]?.slug).toBe("lead");
+      expect(structured.agents[0]?.is_self).toBe(true);
+      expect(structured.agents[0]?.launch).toBe("foreground");
+
+      const profile = await client.callTool({ name: "get_agent_profile", arguments: { slug: "main" } });
+      expect(profile.isError).toBeUndefined();
+      expect(JSON.stringify(profile.structuredContent)).toContain("lead");
+
+      for (const bad of ["main", "lead", "@main", "@lead"]) {
+        const res = await client.callTool({ name: "despawn_agent", arguments: { handle: bad } });
+        expect(res.isError).toBe(true);
+      }
+
+      currentCaller = { handle: "backend", role: "worker" };
+      const sendToMain = await client.callTool({
+        name: "send_message",
+        arguments: { to: ["main"], body: "hello lead" },
+      });
+      expect(sendToMain.isError).toBeUndefined();
+      expect(harness.events[0]?.participants).toEqual(["backend", "lead"]);
+      const sendToLead = await client.callTool({
+        name: "send_message",
+        arguments: { to: ["lead"], body: "direct" },
+      });
+      expect(sendToLead.isError).toBeUndefined();
+      expect(harness.events[1]?.participants).toEqual(["backend", "lead"]);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  test("plain-session @lead reaches the foreground session and the lead persona row is not listed", async () => {
+    const projectDir = makeProject();
+    const agentsDir = join(projectDir, ".agents");
+    mkdirSync(join(agentsDir, "lead"), { recursive: true });
+    mkdirSync(join(agentsDir, "backend"), { recursive: true });
+    writeFileSync(
+      join(agentsDir, "lead", "AGENTS.md"),
+      "---\nname: lead\ndescription: Project coordinator.\n---\n# Lead\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(agentsDir, "backend", "AGENTS.md"),
+      "---\nname: backend\ndescription: Owns the API.\n---\n# Backend\n",
+      "utf8",
+    );
+    const harness = createHarness(projectDir);
+    harness.live.set("backend", { handle: "backend", role: "worker", activity: "idle" });
+    const workerClient = await harness.connectClient("backend", "worker");
+
+    for (const alias of ["lead", "@lead", "main", "@main"]) {
+      const sent = await workerClient.callTool({
+        name: "send_message",
+        arguments: { to: [alias], body: `hello via ${alias}` },
+      });
+      expect(sent.isError).toBeUndefined();
+    }
+    expect(harness.events.length).toBe(4);
+    for (const event of harness.events) expect(event.participants).toEqual(["backend", "main"]);
+
+    const mainClient = await harness.connectClient("main", "main");
+    const listed = await mainClient.callTool({ name: "list_agents", arguments: {} });
+    const structured = listed.structuredContent as { agents: { slug: string; launch?: string }[] };
+    expect(structured.agents.map((agent) => agent.slug)).toEqual(["main", "backend"]);
+    expect(JSON.stringify(listed.content)).toContain("also reachable as @lead");
+
+    const profile = await mainClient.callTool({ name: "get_agent_profile", arguments: { slug: "lead" } });
+    expect(profile.isError).toBeUndefined();
+    expect((profile.structuredContent as { slug: string }).slug).toBe("main");
+
+    const spawnLead = await mainClient.callTool({ name: "spawn_agent", arguments: { slug: "lead" } });
+    expect(spawnLead.isError).toBe(true);
+    expect(JSON.stringify(spawnLead.content)).toContain("pi --lead");
+  });
+
+  test("lead-session roster says the foreground is also reachable as @main", async () => {
+    const projectDir = makeProject();
+    const { anonymousForeground } = await import("../src/roster.ts");
+    const harness = createHarness(projectDir);
+    harness.live.clear();
+    harness.live.set("lead", { handle: "lead", role: "main", activity: "idle" });
+    const server = createTeamMcpServer("main", {
+      projectDir,
+      foreground: { ...anonymousForeground(), handle: "lead", role: "Test lead role" },
+      conversations: harness.conversations,
+      resolveCaller: () => ({ handle: "lead", role: "main" }),
+      listLiveAgents: () => harness.live,
+      spawnWorker: async (persona) => ({ handle: persona.slug, status: "online" as const }),
+      despawnWorker: async () => {},
+      onMessageCreated: () => {},
+    });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "lead-alias", version: "0.1.0" });
+    await server.connect(st);
+    await client.connect(ct);
+    openClosers.push(async () => {
+      await client.close();
+      await server.close();
+    });
+    const listed = await client.callTool({ name: "list_agents", arguments: {} });
+    expect(JSON.stringify(listed.content)).toContain("also reachable as @main");
+    for (const alias of ["lead", "main"]) {
+      const profile = await client.callTool({ name: "get_agent_profile", arguments: { slug: alias } });
+      expect((profile.structuredContent as { slug: string }).slug).toBe("lead");
+    }
+  });
+});
+
+describe("coordinator alias resolution", () => {
+  const handles = ["main", "lead"];
+  const inputs = ["main", "@main", "lead", "@lead", " lead ", "backend", "@backend", "ghost"];
+
+  test("every coordinator alias resolves to the foreground handle and other handles are untouched", async () => {
+    const { resolveHandle } = await import("../src/roster.ts");
+    for (const foreground of handles) {
+      for (const alias of ["main", "@main", "lead", "@lead", " lead "]) {
+        expect(resolveHandle(foreground, alias)).toBe(foreground);
+      }
+      expect(resolveHandle(foreground, "@backend")).toBe("backend");
+      expect(resolveHandle(foreground, "ghost")).toBe("ghost");
+    }
+  });
+
+  test("resolution is idempotent: f(f(x)) equals f(x)", async () => {
+    const { resolveHandle } = await import("../src/roster.ts");
+    for (const foreground of handles) {
+      for (const input of inputs) {
+        const once = resolveHandle(foreground, input);
+        expect(resolveHandle(foreground, once)).toBe(once);
+      }
+    }
+  });
+
+  test("foregroundAliases lists exactly the other coordinator handle", async () => {
+    const { foregroundAliases } = await import("../src/roster.ts");
+    expect(foregroundAliases("main")).toEqual(["lead"]);
+    expect(foregroundAliases("lead")).toEqual(["main"]);
+  });
+});

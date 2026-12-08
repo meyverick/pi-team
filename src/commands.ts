@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-c
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { ConversationStoreError } from "./conversations.ts";
 import type { TeamRuntimeController } from "./hooks.ts";
-import { RESERVED_MAIN_HANDLE, scanTeamRoster } from "./roster.ts";
+import { resolveHandle, scanTeamRoster } from "./roster.ts";
 
 export function registerTeamCommand(pi: ExtensionAPI, controller: TeamRuntimeController): void {
   pi.registerCommand("team", {
@@ -15,7 +15,8 @@ export function registerTeamCommand(pi: ExtensionAPI, controller: TeamRuntimeCon
 
       if (lower.startsWith("chat ")) {
         const partial = trimmedLeft.slice(5).trim().replace(/^#/, "").toLowerCase();
-        const convs = hub?.conversations.inspectAllConversations(RESERVED_MAIN_HANDLE) ?? [];
+        const foregroundHandle = hub?.foregroundHandle ?? "main";
+        const convs = hub?.conversations.inspectAllConversations(foregroundHandle) ?? [];
         const items = convs
           .filter((c) => c.conversation.startsWith(partial))
           .map((c) => ({
@@ -66,7 +67,7 @@ export function registerTeamCommand(pi: ExtensionAPI, controller: TeamRuntimeCon
         const scan = scanTeamRoster(ctx.cwd);
         const liveMap = hub.listLiveAgents();
         const runningWorkers = hub.workers.listReadySnapshots();
-        const convs = hub.conversations.inspectAllConversations(RESERVED_MAIN_HANDLE);
+        const convs = hub.conversations.inspectAllConversations(hub.foregroundHandle);
 
         const runningText =
           runningWorkers.length > 0
@@ -136,13 +137,14 @@ export function registerTeamCommand(pi: ExtensionAPI, controller: TeamRuntimeCon
       }
 
       if (subLower === "despawn") {
-        const handle = rest[0]?.trim().replace(/^@/, "");
-        if (!handle || rest.length > 1) {
+        const rawHandle = rest[0]?.trim() ?? "";
+        if (!rawHandle || rest.length > 1) {
           notify("Usage: /team despawn <handle>", "error");
           return;
         }
-        if (handle === RESERVED_MAIN_HANDLE) {
-          notify("Cannot despawn @main.", "error");
+        const handle = resolveHandle(hub.foregroundHandle, rawHandle);
+        if (handle === hub.foregroundHandle) {
+          notify(`Cannot despawn @${handle}.`, "error");
           return;
         }
         if (!hub.workers.hasHandle(handle)) {

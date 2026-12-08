@@ -6,7 +6,7 @@ import { parseAndValidateAgentFrontmatter } from "../src/frontmatter.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PACKAGE_ROOT = resolve(__dirname, "..");
-const SKILLS_ROOT = join(PACKAGE_ROOT, "resources", "skills");
+const SKILLS_ROOT = join(PACKAGE_ROOT, "resources", "personas", "lead", "skills");
 
 const COMMON_FORBIDDEN = [
   /\/Users\//,
@@ -22,6 +22,7 @@ const COMMON_FORBIDDEN = [
   /\bmcp__messenger__/,
   /\bmcp__team__list_team\b/,
   /--agent\b/,
+  /\bopenspec\b/i,
 ];
 
 type ManagedSkillExpectation = {
@@ -31,44 +32,39 @@ type ManagedSkillExpectation = {
   readonly bodyExcludes?: string[];
 };
 
-const MANAGED_SKILLS: ManagedSkillExpectation[] = [
-  {
-    name: "team-coordination",
-    forbidden: COMMON_FORBIDDEN,
-    bodyIncludes: [
-      "list_agents",
-      "get_agent_profile",
-      "spawn_agent",
-      "despawn_agent",
-      "send_message",
-      "read_messages",
-      "team-authoring",
-      "team-staffing",
-      "team-tasking",
-    ],
-  },
+const COORDINATOR_SKILLS: ManagedSkillExpectation[] = [
   {
     name: "team-authoring",
-    forbidden: [...COMMON_FORBIDDEN, /\bopenspec\b/i],
+    forbidden: [...COMMON_FORBIDDEN, /differently named persona/i],
     bodyIncludes: [
       "Interactive Approval",
       "Direct Roster Ownership",
+      "Managed Folders Read-Only",
+      ".pi-team-managed.json",
+      "every nested folder or file inside it",
+      "./.agents/skills/AGENTS.md",
       "mcp__team__list_agents()",
-      "mcp__team__get_agent_profile(slug)",
+      "mcp__team__get_agent_profile({ slug })",
       "metadata.model",
       "metadata.thinking",
+      "Managed Folder Edit Is Reset",
     ],
   },
   {
     name: "team-staffing",
-    forbidden: COMMON_FORBIDDEN,
+    forbidden: [...COMMON_FORBIDDEN, /\/skill:/],
     bodyIncludes: [
       "mcp__team__list_agents()",
-      "mcp__team__get_agent_profile(slug)",
+      "mcp__team__get_agent_profile({ slug })",
+      "./.agents/skills/",
       "Ready",
       "Needs Upgrade",
       "Missing Role",
+      "Durable Role",
+      ".pi-team-managed.json",
       "team-authoring",
+      "launch: foreground",
+      "scans disk fresh on every call",
       "## Gotchas",
     ],
   },
@@ -76,12 +72,13 @@ const MANAGED_SKILLS: ManagedSkillExpectation[] = [
     name: "team-tasking",
     forbidden: COMMON_FORBIDDEN,
     bodyIncludes: [
-      "openspec validate",
-      "openspec-apply-change <change-id>",
-      "openspec-verify-change",
       "mcp__team__list_agents()",
+      'mcp__team__get_agent_profile({ slug: "<slug>" })',
       "mcp__team__send_message",
       "mcp__team__read_messages",
+      "End your turn after dispatching",
+      "has_more",
+      "single bounded fix round",
     ],
     bodyExcludes: ["mcp__team__spawn_agent", "mcp__team__despawn_agent"],
   },
@@ -106,7 +103,7 @@ describe("managed team skill suite", () => {
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
       .sort();
-    expect(onDisk).toEqual(MANAGED_SKILLS.map((skill) => skill.name).sort());
+    expect(onDisk).toEqual(COORDINATOR_SKILLS.map((skill) => skill.name).sort());
   });
 
   test("the package manifest no longer declares package skills", () => {
@@ -117,7 +114,7 @@ describe("managed team skill suite", () => {
     expect(pkg.pi?.skills).toBeUndefined();
   });
 
-  for (const skill of MANAGED_SKILLS) {
+  for (const skill of COORDINATOR_SKILLS) {
     test(`${skill.name}: strict frontmatter, density, portability, and workflow contract`, () => {
       const skillPath = join(skillDir(skill.name), "SKILL.md");
       const raw = readFileSync(skillPath, "utf8");
@@ -153,8 +150,7 @@ describe("managed team skill suite", () => {
 
       for (const relativePath of referenceFiles(skill.name)) {
         const content = readFileSync(join(skillDir(skill.name), relativePath), "utf8");
-        for (const pattern of skill.forbidden) {
-          if (pattern.source === "\\bopenspec\\b") continue;
+        for (const pattern of [...skill.forbidden, /\bcontextFiles\b/, /\bbefore_agent_start\b/]) {
           expect(pattern.test(content)).toBe(false);
         }
       }
@@ -177,5 +173,20 @@ describe("managed team skill suite", () => {
       thinking: "high",
     });
     expect(parsed.body).toContain("# Core Service Owner");
+    expect(blueprint).toContain("YAML Quoting");
+    expect(blueprint).toContain("Silent-Skip Traps");
+    expect(blueprint).toContain("`skills`");
+  });
+
+  test("coordination-norms.md covers metadata profile guidance and full async MCP norms", () => {
+    const norms = readFileSync(
+      join(skillDir("team-authoring"), "references", "coordination-norms.md"),
+      "utf8",
+    );
+    expect(norms).toContain("Choosing `metadata` Profiles");
+    expect(norms).toContain("Omit `metadata.model` by default");
+    expect(norms).toContain("has_more");
+    expect(norms).toContain("Async Turn-Yield");
+    expect(norms).toContain("Session Ephemerality");
   });
 });

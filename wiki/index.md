@@ -17,18 +17,18 @@ Load `modules/team` as a Pi package (exposing the `pi-team` extension and its ma
 pi -e /path/to/modules/team
 ```
 
-No `mcp.json` edits and no `--agent` flags are needed. Every classic `pi` session starts as `@main` with its own isolated loopback HTTP hub and registers the unified `team` MCP server (`exposure: "direct"`) automatically on `session_start`.
+No `mcp.json` edits are needed. Start a plain session with `pi` (foreground `@main`, also reachable as `@lead`) or a coordinating session with `pi --lead` (foreground `@lead`, also reachable as `@main`). Either handle reaches the foreground session in any session. Every classic `pi` session starts its own isolated loopback HTTP hub and registers the unified `team` MCP server (`exposure: "direct"`) automatically on `session_start`.
 
-On the first trusted main session, `pi-team` reconciles `team-coordination`, `team-authoring`, `team-staffing`, and `team-tasking` into `./.agents/skills/`. The suite is project-owned: uninstalling `pi-team` leaves it in place for you to manage.
+On every trusted main session, `pi-team` reconciles the `lead` persona, including its `team-authoring`, `team-staffing`, and `team-tasking` coordinator skills, into `./.agents/lead/`; only `--lead` sessions discover those skills. Owned copies of the former shared skills under `./.agents/skills/` are retired. Managed folders are package-owned and reset to package source at session start, discarding local edits with a notice; a customized skill belongs under a different name. The persona is remembered across resume via a `pi-team.persona` session entry. Uninstalling `pi-team` leaves the files in place.
 
 ## 2. Specialist Library Layout & `AGENTS.md` Frontmatter
 
-Each specialist lives in `./.agents/<slug>/AGENTS.md` (with optional agent-only skills under `./.agents/<slug>/skills/` and shared skills under `./.agents/skills/`). `main` is reserved for the foreground Pi coordinator session.
+Each specialist lives in `./.agents/<slug>/AGENTS.md` (with optional agent-only skills under `./.agents/<slug>/skills/` and shared skills under `./.agents/skills/`). `main` is reserved for the foreground Pi coordinator session. The bundled `lead` persona ships its coordinator skills inside `./.agents/lead/skills/`.
 
 ```yaml
 ---
 name: backend
-description: Owns server-side domain logic, persistence migrations, and APIs. Coordinate contract changes with @frontend and report status to @main. Do NOT assign client UI layout.
+description: Owns server-side domain logic, persistence migrations, and APIs. Coordinate contract changes with @frontend and report status to @lead. Do NOT assign client UI layout.
 metadata:
   model: anthropic/claude-sonnet-4-5
   thinking: xhigh
@@ -51,17 +51,17 @@ Validation rules (`src/frontmatter.ts` & `src/roster.ts`):
 
 | Tool | Scope | Purpose |
 | --- | --- | --- |
-| `list_agents()` | All sessions | Returns `@main` + valid `./.agents/` specialists (`slug`, `name`, `role`, `skills`, `metadata`, `status: "online" \| "not_spawned"`, `activity?: "idle" \| "working"`, `is_self`) plus `diagnostics` for invalid `AGENTS.md` files. |
+| `list_agents()` | All sessions | Returns the foreground session (`@lead` / `@main`) + valid `./.agents/` specialists (`slug`, `name`, `role`, `skills`, `metadata`, `status: "online" \| "not_spawned"`, `activity?: "idle" \| "working"`, `is_self`) plus `diagnostics` for invalid `AGENTS.md` files. |
 | `get_agent_profile({ slug })` | All sessions | Returns header metadata, live status/activity, and `{ name, description }` skill summaries without exposing the `AGENTS.md` prompt body. |
-| `spawn_agent({ slug })` | `@main` only | Launches at most one headless `pi --mode rpc` worker for `<slug>`, applying `metadata.{model,thinking}`, linking `parentSession`, and awaiting readiness before returning. |
-| `despawn_agent({ handle })` | `@main` only | Aborts active work if busy, closes worker `stdin` for clean disposal, and removes the worker. |
-| `send_message({ to, body, topic? })` | All sessions | Async/non-blocking delivery to live handles (`@main` or spawned specialists), auto-creating or continuing an in-memory conversation. Rejects unspawned slugs with guidance to call `spawn_agent` first. |
+| `spawn_agent({ slug })` | Foreground only | Launches at most one headless `pi --mode rpc` worker for `<slug>`, applying `metadata.{model,thinking}`, linking `parentSession`, and awaiting readiness before returning. |
+| `despawn_agent({ handle })` | Foreground only | Aborts active work if busy, closes worker `stdin` for clean disposal, and removes the worker. |
+| `send_message({ to, body, topic? })` | All sessions | Async/non-blocking delivery to live handles (`@lead` / `@main` or spawned specialists), auto-creating or continuing an in-memory conversation. Rejects unspawned slugs with guidance to call `spawn_agent` first. |
 | `read_messages({ conversation?, after_id?, limit? })` | All sessions | Lists active conversations and unread counts when `conversation` is omitted, or reads paginated messages and advances `read_cursor`. |
 
 ## 4. Runtime Internals
 
 1. **Hub Mode vs. Worker Mode (`src/hooks.ts`, `src/hub.ts`, `src/worker-client.ts`)**:
-   - Without `PI_TEAM_HUB_URL`, the extension boots **Hub Mode** on `session_start`: binds an in-process `node:http` server on `127.0.0.1:0` with a 32-byte random bearer token (`timingSafeEqual`) and registers `@main`.
+   - Without `PI_TEAM_HUB_URL`, the extension boots **Hub Mode** on `session_start`: binds an in-process `node:http` server on `127.0.0.1:0` with a 32-byte random bearer token (`timingSafeEqual`) and registers the foreground session (`@main`, or `@lead` under `--lead`).
    - Spawned children receive `PI_TEAM_HUB_URL`, `PI_TEAM_TOKEN`, `PI_TEAM_AGENT`, and `PI_TEAM_SESSION_ID` to boot **Worker Mode**: connect SSE `/api/sessions/:id/events` (completing Main's readiness handshake), stack frontmatter-stripped `./.agents/<slug>/AGENTS.md` after global and workspace `AGENTS.md` in `before_agent_start`, contribute `./.agents/<slug>/skills/` in `resources_discover` when `ctx.isProjectTrusted()` is `true`, and skip nested hub creation and TUI calls.
 2. **Managed RPC Workers & Backpressure Safety (`src/workers.ts`, `src/sessions.ts`)**:
    - Workers run `pi --mode rpc --extension <selfPath>` with a linked session file (`parentSession` -> Main, or `--no-session` when Main has no session file).
@@ -71,7 +71,7 @@ Validation rules (`src/frontmatter.ts` & `src/roster.ts`):
    - Idle recipients wake immediately via `pi.sendMessage(..., { triggerTurn: true, deliverAs: "followUp" })`; busy recipients coalesce unread notices into one `team-nudge` message at `agent_before_settle`.
    - Consecutive autonomous wakeups cap at `PI_TEAM_MAX_AUTO_TURNS` (default `10`), reset on human input, and pause on Escape abort.
    - Interactive Hub UI provides live footer status, busy arrival toasts, readable chat/lifecycle tool cards, and `/team` (`/team`, `/team chat <conversation>`, `/team despawn <handle>`).
-4. **Managed Project Skill Suite (`src/project-skills.ts`)**:
-   - Every trusted main session (`session_start`, never a worker) reconciles the package's `resources/skills/` into `./.agents/skills/` at the repository root (nearest ancestor with `.git` or `.agents`).
-   - Each managed folder carries `.pi-team-managed.json` (`name`, `version`, `sourceHash`). Owned folders are replaced wholesale for exact parity; a same-name folder without the marker is never touched and produces one warning.
-   - Newly created folders are contributed through `resources_discover` so they load in the same session. Uninstall leaves the files behind by design.
+4. **Managed Persona Suite (`src/project-skills.ts`)**:
+   - Every trusted main session (`session_start`, never a worker) reconciles the package's `resources/personas/lead/` into `./.agents/lead/` at the repository root (nearest ancestor with `.git` or `.agents`). The persona folder carries its coordinator skills under `skills/`; only `--lead` sessions contribute that directory through `resources_discover`, via the foreground persona path. Plain sessions and spawned workers do not discover it.
+   - Each managed folder carries `.pi-team-managed.json` (`schema: 2`, `name`, `version`, `sourceHash`). The on-disk hash (hash v2 over files, directories, symlinks, and other entries, skipping `.DS_Store`, `Thumbs.db`, and `desktop.ini`, excluding the marker) is compared with the package source: matching content stays untouched, legacy `schema: 1` markers and quiet package updates refresh without a notice, and any local drift resets the folder to source with one `pi-team: reset managed <name> (local edits discarded)` warning. A same-name folder without a valid marker is never touched and produces one warning.
+   - Former shared coordinator skill folders in `./.agents/skills/` are retired: an owned copy is removed with one notice, and a marker-less folder is left untouched. Uninstall leaves the files behind by design.

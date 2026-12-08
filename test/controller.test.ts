@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { TEAM_NUDGE_CUSTOM_TYPE, TeamRuntimeController } from "../src/hooks.ts";
+import { reconcileProjectSkills } from "../src/project-skills.ts";
 import { ENV_HUB_TOKEN, ENV_HUB_URL, ENV_WORKER_AGENT, ENV_WORKER_SESSION_ID } from "../src/workers.ts";
 
 const tempDirs: string[] = [];
@@ -79,7 +80,9 @@ describe("TeamRuntimeController (Hub Mode vs Worker Mode)", () => {
         return {
           projectRoot: options.cwd,
           skillsRoot: join(options.cwd, ".agents", "skills"),
-          results: [{ skill: "team-coordination", outcome: "created" }],
+          personasRoot: join(options.cwd, ".agents"),
+          personaResults: [],
+          retiredResults: [],
         };
       },
     });
@@ -99,13 +102,11 @@ describe("TeamRuntimeController (Hub Mode vs Worker Mode)", () => {
     expect(existsSync(join(cwd, "mcp.json"))).toBe(false);
     expect(existsSync(join(cwd, ".pi"))).toBe(false);
 
-    // Hub Mode leaves prompt contextFiles untouched but exposes newly materialized skills to discovery
+    // Hub Mode leaves prompt contextFiles untouched and contributes no persona skills to a plain session
     const contextFiles = [{ path: join(cwd, "AGENTS.md"), content: "workspace" }];
     ctrl.onBeforeAgentStart({ systemPromptOptions: { contextFiles } as never }, fakeCtx);
     expect(contextFiles).toHaveLength(1);
-    expect(ctrl.onResourcesDiscover(fakeCtx)).toEqual({
-      skillPaths: [join(cwd, ".agents", "skills", "team-coordination")],
-    });
+    expect(ctrl.onResourcesDiscover(fakeCtx)).toBeUndefined();
 
     // Idle wakeup when message arrives for main
     const hub = ctrl.hub;
@@ -216,6 +217,13 @@ describe("TeamRuntimeController (Hub Mode vs Worker Mode)", () => {
     writeFileSync(
       join(cwd, ".agents", "backend", "skills", "db-migrate", "SKILL.md"),
       "---\nname: db-migrate\ndescription: Run migrations.\n---\n# Body\n",
+      "utf8",
+    );
+    // A lead persona with its own skills must not leak into a spawned worker.
+    mkdirSync(join(cwd, ".agents", "lead", "skills", "coord"), { recursive: true });
+    writeFileSync(
+      join(cwd, ".agents", "lead", "skills", "coord", "SKILL.md"),
+      "---\nname: coord\ndescription: Coordination skill.\n---\n# Body\n",
       "utf8",
     );
 
@@ -432,6 +440,327 @@ describe("TeamRuntimeController (Hub Mode vs Worker Mode)", () => {
     expect(sentMessages).toHaveLength(0);
 
     await ctrl.onSessionShutdown(printCtx);
+    controllers.pop();
+  });
+
+  test("reset managed persona surfaces a stderr notice and contributes no skill paths to a plain session", async () => {
+    const cwd = makeDir();
+    mkdirSync(join(cwd, ".git"), { recursive: true });
+    const personasSourceRoot = join(cwd, "source", "personas");
+    mkdirSync(join(personasSourceRoot, "lead"), { recursive: true });
+    writeFileSync(
+      join(personasSourceRoot, "lead", "AGENTS.md"),
+      "---\nname: lead\ndescription: Test lead.\n---\n\nBody\n",
+    );
+
+    reconcileProjectSkills({ cwd, trusted: true, personasSourceRoot, version: "1.0.0" });
+    writeFileSync(join(cwd, ".agents", "lead", "AGENTS.md"), "# edited\n");
+
+    const stderr: string[] = [];
+    const fakePi = {
+      registerMcpServer() {},
+      unregisterMcpServer() {},
+      sendMessage() {},
+    } as unknown as ExtensionAPI;
+    const ctx = {
+      cwd,
+      mode: "print",
+      hasUI: false,
+      isIdle: () => true,
+      isProjectTrusted: () => true,
+      sessionManager: {},
+      ui: {
+        setStatus() {},
+        notify() {},
+      },
+    } as unknown as ExtensionContext;
+
+    const ctrl = new TeamRuntimeController(fakePi, {
+      env: {},
+      reconcileSkillsFn: (options) =>
+        reconcileProjectSkills({ ...options, personasSourceRoot, version: "1.0.0" }),
+      writeStderr: (text) => {
+        stderr.push(text);
+      },
+    });
+    await ctrl.onSessionStart(ctx);
+    controllers.push({ ctrl, ctx });
+
+    expect(stderr.some((line) => line.includes("pi-team: reset managed lead"))).toBe(true);
+    expect(ctrl.onResourcesDiscover(ctx)).toBeUndefined();
+
+    await ctrl.onSessionShutdown(ctx);
+    controllers.pop();
+  });
+});
+
+describe("lead persona flag, resolution, injection, and memory", () => {
+  function makeFakePi(flags: Record<string, unknown> = {}) {
+    const appended: { type: string; data: unknown }[] = [];
+    return {
+      appended,
+      getFlag: (name: string) => flags[name],
+      registerMcpServer() {},
+      unregisterMcpServer() {},
+      sendMessage() {},
+      appendEntry: (customType: string, data: unknown) => {
+        appended.push({ type: customType, data });
+      },
+    };
+  }
+
+  function makeCtx(
+    cwd: string,
+    opts: {
+      trusted?: boolean;
+      branch?: unknown[];
+      sessionFile?: string | undefined;
+      hasUI?: boolean;
+    } = {},
+  ) {
+    const notices: { message: string; type?: string }[] = [];
+    return {
+      notices,
+      ctx: {
+        cwd,
+        mode: "tui",
+        hasUI: opts.hasUI ?? false,
+        isIdle: () => true,
+        isProjectTrusted: () => opts.trusted ?? true,
+        sessionManager: {
+          getSessionFile: () => (opts.sessionFile === undefined ? join(cwd, "main.jsonl") : opts.sessionFile),
+          getSessionDir: () => cwd,
+          getBranch: () => opts.branch ?? [],
+        },
+        ui: {
+          setStatus() {},
+          notify(message: string, type?: string) {
+            notices.push({ message, type });
+          },
+        },
+      } as unknown as ExtensionContext,
+    };
+  }
+
+  function writeLeadPersona(cwd: string, body = "# Lead body\n") {
+    mkdirSync(join(cwd, ".agents", "lead"), { recursive: true });
+    writeFileSync(
+      join(cwd, ".agents", "lead", "AGENTS.md"),
+      ["---", "name: lead", "description: Test lead coordinator.", "---", "", body].join("\n"),
+      "utf8",
+    );
+  }
+
+  test("workers ignore the flag and anonymous sessions keep main", async () => {
+    const cwd = makeDir();
+    const fakePi = makeFakePi({ lead: true }) as unknown as ExtensionAPI;
+    const { ctx } = makeCtx(cwd);
+    const ctrl = new TeamRuntimeController(fakePi, {
+      env: {
+        [ENV_HUB_URL]: "http://127.0.0.1:1",
+        [ENV_HUB_TOKEN]: "t",
+        [ENV_WORKER_AGENT]: "backend",
+        [ENV_WORKER_SESSION_ID]: "s",
+      },
+      reconcileSkillsFn: (() => ({
+        projectRoot: cwd,
+        skillsRoot: join(cwd, ".agents", "skills"),
+        personasRoot: join(cwd, ".agents"),
+        personaResults: [],
+        retiredResults: [],
+      })) as never,
+      connectWorkerFn: (async () => {
+        throw new Error("no hub");
+      }) as never,
+    });
+    // Worker path ignores flag; startup fails only due to stubbed connection
+    await ctrl.onSessionStart(ctx);
+    expect(ctrl.foreground.handle).toBe("main");
+    controllers.push({ ctrl, ctx });
+  });
+
+  test("flag resolves project persona, injects once after workspace rules, and records memory", async () => {
+    const cwd = makeDir();
+    writeLeadPersona(cwd);
+    const fakePi = makeFakePi({ lead: true }) as unknown as ExtensionAPI;
+    const { ctx } = makeCtx(cwd);
+    const ctrl = new TeamRuntimeController(fakePi, { env: {} });
+    await ctrl.onSessionStart(ctx);
+    controllers.push({ ctrl, ctx });
+    expect(ctrl.hub).toBeDefined();
+    expect(ctrl.foreground.handle).toBe("lead");
+    const contextFiles = [
+      { path: "/global/AGENTS.md", content: "global" },
+      { path: join(cwd, "AGENTS.md"), content: "workspace" },
+    ];
+    ctrl.onBeforeAgentStart({ systemPromptOptions: { contextFiles } as never }, ctx);
+    ctrl.onBeforeAgentStart({ systemPromptOptions: { contextFiles } as never }, ctx);
+    expect(contextFiles).toHaveLength(3);
+    expect(contextFiles[2]?.path).toBe(join(cwd, ".agents", "lead", "AGENTS.md"));
+    expect((fakePi as unknown as { appended: unknown[] }).appended).toHaveLength(1);
+  });
+
+  test("invalid explicit persona fails fast with exit 1 and no hub", async () => {
+    const cwd = makeDir();
+    mkdirSync(join(cwd, ".agents", "lead"), { recursive: true });
+    writeFileSync(
+      join(cwd, ".agents", "lead", "AGENTS.md"),
+      "---\nname: lead\n---\n# missing desc\n",
+      "utf8",
+    );
+    const stderr: string[] = [];
+    let shutdown = false;
+    const fakePi = makeFakePi({ lead: true }) as unknown as ExtensionAPI;
+    const { ctx } = makeCtx(cwd);
+    (ctx as { shutdown?: () => void }).shutdown = () => {
+      shutdown = true;
+    };
+    const ctrl = new TeamRuntimeController(fakePi, {
+      env: {},
+      writeStderr: (t) => stderr.push(t),
+    });
+    process.exitCode = 0;
+    await ctrl.onSessionStart(ctx);
+    controllers.push({ ctrl, ctx });
+    expect(ctrl.hub).toBeUndefined();
+    expect(process.exitCode).toBe(1);
+    expect(shutdown).toBe(true);
+    expect(stderr.join("")).toContain("Invalid lead persona");
+    process.exitCode = 0;
+  });
+
+  test("missing folder resolves via reconciled managed copy; untrusted falls back to packaged with no write", async () => {
+    {
+      const cwd = makeDir();
+      const fakePi = makeFakePi({ lead: true }) as unknown as ExtensionAPI;
+      const { ctx } = makeCtx(cwd, { trusted: true });
+      const ctrl = new TeamRuntimeController(fakePi, { env: {} });
+      await ctrl.onSessionStart(ctx);
+      controllers.push({ ctrl, ctx });
+      expect(ctrl.hub).toBeDefined();
+      expect(ctrl.foreground.handle).toBe("lead");
+      expect(ctrl.foreground.persona?.agentsFile).toBe(join(cwd, ".agents", "lead", "AGENTS.md"));
+      await ctrl.onSessionShutdown(ctx);
+      controllers.pop();
+    }
+    {
+      const cwd = makeDir();
+      const fakePi = makeFakePi({ lead: true }) as unknown as ExtensionAPI;
+      const { ctx } = makeCtx(cwd, { trusted: false });
+      const ctrl = new TeamRuntimeController(fakePi, { env: {} });
+      await ctrl.onSessionStart(ctx);
+      controllers.push({ ctrl, ctx });
+      expect(ctrl.hub).toBeDefined();
+      expect(ctrl.foreground.handle).toBe("lead");
+      expect(ctrl.foreground.persona?.agentsFile).toContain("pi-team:");
+      const contextFiles: { path: string; content: string }[] = [];
+      ctrl.onBeforeAgentStart({ systemPromptOptions: { contextFiles } as never }, ctx);
+      expect(contextFiles).toHaveLength(1);
+      expect(contextFiles[0]?.path).toContain("pi-team:");
+      expect(existsSync(join(cwd, ".agents", "lead"))).toBe(false);
+      await ctrl.onSessionShutdown(ctx);
+      controllers.pop();
+    }
+  });
+
+  test("resume restores remembered persona, explicit wins, invalid degrades, no-session skips record", async () => {
+    const cwd = makeDir();
+    writeLeadPersona(cwd);
+    const branch = [{ type: "custom", customType: "pi-team.persona", data: { slug: "lead" } }];
+    // Restore without flag
+    {
+      const fakePi = makeFakePi({}) as unknown as ExtensionAPI;
+      const { ctx } = makeCtx(cwd, { branch });
+      const ctrl = new TeamRuntimeController(fakePi, { env: {} });
+      await ctrl.onSessionStart(ctx);
+      controllers.push({ ctrl, ctx });
+      expect(ctrl.foreground.handle).toBe("lead");
+      await ctrl.onSessionShutdown(ctx);
+      controllers.pop();
+    }
+    // Invalid remembered degrades to anonymous with warning
+    {
+      const fakePi = makeFakePi({}) as unknown as ExtensionAPI;
+      const { ctx, notices } = makeCtx(cwd, {
+        hasUI: true,
+        branch: [{ type: "custom", customType: "pi-team.persona", data: { slug: "ghost" } }],
+      });
+      const ctrl = new TeamRuntimeController(fakePi, { env: {} });
+      await ctrl.onSessionStart(ctx);
+      controllers.push({ ctrl, ctx });
+      expect(ctrl.foreground.handle).toBe("main");
+      expect(notices.some((n) => n.message.includes("ghost") || n.message.includes("without persona"))).toBe(
+        true,
+      );
+      await ctrl.onSessionShutdown(ctx);
+      controllers.pop();
+    }
+    // Explicit flag wins and does not duplicate the record
+    {
+      const fakePi = makeFakePi({ lead: true }) as unknown as ExtensionAPI;
+      const { ctx } = makeCtx(cwd, { branch });
+      const ctrl = new TeamRuntimeController(fakePi, { env: {} });
+      await ctrl.onSessionStart(ctx);
+      controllers.push({ ctrl, ctx });
+      expect(ctrl.foreground.handle).toBe("lead");
+      expect((fakePi as unknown as { appended: unknown[] }).appended).toHaveLength(0);
+      await ctrl.onSessionShutdown(ctx);
+      controllers.pop();
+    }
+    // --no-session (no session file) records nothing
+    {
+      const fakePi = makeFakePi({ lead: true }) as unknown as ExtensionAPI;
+      const { ctx } = makeCtx(cwd, { sessionFile: undefined });
+      // Force undefined session file
+      (ctx.sessionManager as { getSessionFile: () => undefined }).getSessionFile = () => undefined;
+      const ctrl = new TeamRuntimeController(fakePi, { env: {} });
+      await ctrl.onSessionStart(ctx);
+      controllers.push({ ctrl, ctx });
+      expect(ctrl.foreground.handle).toBe("lead");
+      expect((fakePi as unknown as { appended: unknown[] }).appended).toHaveLength(0);
+      await ctrl.onSessionShutdown(ctx);
+      controllers.pop();
+    }
+  });
+
+  test("persona skills are contributed only when trusted", async () => {
+    const cwd = makeDir();
+    writeLeadPersona(cwd);
+    mkdirSync(join(cwd, ".agents", "lead", "skills", "coord"), { recursive: true });
+    writeFileSync(
+      join(cwd, ".agents", "lead", "skills", "coord", "SKILL.md"),
+      "---\nname: coord\ndescription: Coordination skill.\n---\n# Body\n",
+      "utf8",
+    );
+    const fakePi = makeFakePi({ lead: true }) as unknown as ExtensionAPI;
+    const { ctx } = makeCtx(cwd, { trusted: true });
+    const ctrl = new TeamRuntimeController(fakePi, { env: {} });
+    await ctrl.onSessionStart(ctx);
+    controllers.push({ ctrl, ctx });
+    const discovered = ctrl.onResourcesDiscover(ctx);
+    expect(discovered?.skillPaths).toContain(join(cwd, ".agents", "lead", "skills"));
+    await ctrl.onSessionShutdown(ctx);
+    controllers.pop();
+
+    // A plain session (no --lead) in the same project never discovers the persona's skills.
+    const plainPi = makeFakePi({}) as unknown as ExtensionAPI;
+    const plain = makeCtx(cwd, { trusted: true });
+    const plainCtrl = new TeamRuntimeController(plainPi, { env: {} });
+    await plainCtrl.onSessionStart(plain.ctx);
+    controllers.push({ ctrl: plainCtrl, ctx: plain.ctx });
+    expect(plainCtrl.foreground.handle).toBe("main");
+    expect(plainCtrl.onResourcesDiscover(plain.ctx)).toBeUndefined();
+    await plainCtrl.onSessionShutdown(plain.ctx);
+    controllers.pop();
+
+    const fakePi2 = makeFakePi({ lead: true }) as unknown as ExtensionAPI;
+    const untrusted = makeCtx(cwd, { trusted: false });
+    const ctrl2 = new TeamRuntimeController(fakePi2, { env: {} });
+    await ctrl2.onSessionStart(untrusted.ctx);
+    controllers.push({ ctrl: ctrl2, ctx: untrusted.ctx });
+    // Untrusted falls back to packaged (no skillsDir), so no persona skills contributed
+    expect(ctrl2.foreground.persona?.skillsDir).toBeUndefined();
+    await ctrl2.onSessionShutdown(untrusted.ctx);
     controllers.pop();
   });
 });

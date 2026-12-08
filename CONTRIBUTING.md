@@ -34,7 +34,7 @@ A single suite runs with `bun test test/<file>.test.ts`.
 
 ## What to Change
 
-- `src/` - extension code; `test/` - matching suites; `resources/skills/` - the coordinator skills shipped to projects; `examples/` - the starter team; `wiki/` - documentation.
+- `src/` - extension code; `test/` - matching suites; `resources/personas/lead/skills/` - the coordinator skills shipped inside the `lead` persona; `examples/` - the starter team; `wiki/` - documentation.
 - Add a test for every behavior change. Frontmatter, roster containment, conversation privacy, and worker lifecycle changes need explicit cases.
 - Keep the extension inert outside a session: no servers, timers, or handles before `session_start`.
 - Read project and session files as inputs; never create `.pi/` state or mutate user configuration.

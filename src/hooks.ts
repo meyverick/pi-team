@@ -11,13 +11,64 @@ import type { PendingNudgeItem } from "./conversations.ts";
 import { parseAndValidateAgentFrontmatter } from "./frontmatter.ts";
 import { type StartTeamHubOptions, startTeamHub, type TeamHubInstance } from "./hub.ts";
 import type { MessageCreatedEvent } from "./mcp.ts";
-import { reconcileProjectSkills } from "./project-skills.ts";
-import { type AgentPersona, RESERVED_MAIN_HANDLE, resolveAgentResult } from "./roster.ts";
+import { reconcileProjectSkills, resolvePackageRoot } from "./project-skills.ts";
+import {
+  type AgentPersona,
+  anonymousForeground,
+  type ForegroundIdentity,
+  isForegroundPersonaSlug,
+  resolveAgentResult,
+} from "./roster.ts";
 import { type PendingNudgeResponse, TeamWorkerClient } from "./worker-client.ts";
 import { ENV_HUB_TOKEN, ENV_HUB_URL, ENV_WORKER_AGENT, ENV_WORKER_SESSION_ID } from "./workers.ts";
 
 export const ENV_MAX_AUTO_TURNS = "PI_TEAM_MAX_AUTO_TURNS";
 export const TEAM_NUDGE_CUSTOM_TYPE = "team-nudge";
+export const TEAM_PERSONA_ENTRY_TYPE = "pi-team.persona";
+export const PACKAGED_LEAD_LABEL = "pi-team:personas/lead/AGENTS.md";
+
+export function readRememberedPersonaSlug(
+  branchEntries:
+    | readonly { readonly type?: unknown; readonly customType?: unknown; readonly data?: unknown }[]
+    | undefined,
+): string | undefined {
+  if (!branchEntries) return undefined;
+  let slug: string | undefined;
+  for (const entry of branchEntries) {
+    if (
+      entry &&
+      (entry as { type?: unknown }).type === "custom" &&
+      (entry as { customType?: unknown }).customType === TEAM_PERSONA_ENTRY_TYPE
+    ) {
+      const data = (entry as { data?: unknown }).data as { slug?: unknown } | undefined;
+      if (data && typeof data.slug === "string" && data.slug.trim().length > 0) {
+        slug = data.slug.trim();
+      }
+    }
+  }
+  return slug;
+}
+
+export function loadPackagedLeadPersona(): AgentPersona | undefined {
+  try {
+    const packageRoot = resolvePackageRoot();
+    const agentsFile = join(packageRoot, "resources", "personas", "lead", "AGENTS.md");
+    const rawContent = readFileSync(agentsFile, "utf8");
+    const parsed = parseAndValidateAgentFrontmatter(rawContent);
+    if (!parsed.ok) return undefined;
+    return {
+      slug: "lead",
+      name: parsed.frontmatter.name,
+      role: parsed.frontmatter.description,
+      metadata: parsed.frontmatter.metadata,
+      agentsFile: PACKAGED_LEAD_LABEL,
+      skillsDir: undefined,
+      body: parsed.body,
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 export function formatTeamNudgeText(items: readonly PendingNudgeItem[]): string {
   const summary = items
@@ -63,11 +114,11 @@ export class TeamRuntimeController {
   hub: TeamHubInstance | undefined;
   workerClient: TeamWorkerClient | undefined;
   workerPersona: AgentPersona | undefined;
+  foreground: ForegroundIdentity = anonymousForeground();
   sessionCwd: string | undefined;
 
   private lastCtx: ExtensionContext | undefined;
   private mcpRegistered = false;
-  private materializedSkillPaths: string[] = [];
   private workerStartupFailed = false;
   private missingAgentsFileWarned = false;
   private unreadTotal = 0;
@@ -94,7 +145,7 @@ export class TeamRuntimeController {
   get stateSnapshot() {
     return {
       mode: this.isWorkerMode ? ("worker" as const) : ("hub" as const),
-      handle: this.isWorkerMode ? this.workerPersona?.slug : RESERVED_MAIN_HANDLE,
+      handle: this.isWorkerMode ? this.workerPersona?.slug : this.foreground.handle,
       activeWorkers: this.hub?.workers.activeCount ?? 0,
       unreadTotal: this.unreadTotal,
       autonomousCount: this.autonomousCount,
@@ -116,7 +167,7 @@ export class TeamRuntimeController {
     const snapshots = this.hub.workers.listReadySnapshots();
     const activeWorkers = snapshots.length;
     const workingWorkers = snapshots.filter((s) => s.activity === "working").length;
-    this.unreadTotal = this.hub.conversations.getUnreadTotal(RESERVED_MAIN_HANDLE);
+    this.unreadTotal = this.hub.conversations.getUnreadTotal(this.hub.foregroundHandle);
     ctx.ui.setStatus(
       "team",
       formatTeamFooterStatus({
@@ -136,7 +187,7 @@ export class TeamRuntimeController {
     this.unreadTotal = 0;
     this.workerStartupFailed = false;
     this.missingAgentsFileWarned = false;
-    this.materializedSkillPaths = [];
+    this.foreground = anonymousForeground();
 
     if (this.isWorkerMode) {
       await this.startWorkerSession(ctx);
@@ -144,19 +195,134 @@ export class TeamRuntimeController {
     }
 
     this.reconcileManagedSkills(ctx);
+    const resolved = this.resolveForegroundPersona(ctx);
+    if (!resolved.ok) {
+      return;
+    }
     await this.startHubSession(ctx);
+  }
+
+  /** Resolve the foreground persona after reconcile and before the hub starts.
+   * Worker mode is handled by the caller. Returns `{ ok: false }` when the launch
+   * was rejected (invalid explicit flag) and the hub must not start. */
+  private resolveForegroundPersona(ctx: ExtensionContext): { ok: boolean } {
+    let explicitFlag = false;
+    try {
+      explicitFlag = Boolean(this.pi.getFlag("lead"));
+    } catch {
+      explicitFlag = false;
+    }
+    const trusted = ctx.isProjectTrusted();
+    const branchEntries = ctx.sessionManager.getBranch?.() as
+      | readonly { readonly type?: unknown; readonly customType?: unknown; readonly data?: unknown }[]
+      | undefined;
+
+    if (explicitFlag) {
+      return this.resolveExplicitLead(ctx, trusted);
+    }
+
+    const remembered = readRememberedPersonaSlug(branchEntries);
+    if (!remembered) {
+      this.foreground = anonymousForeground();
+      return { ok: true };
+    }
+    if (!isForegroundPersonaSlug(remembered)) {
+      this.warnRememberedInvalid(ctx, remembered, ["Unknown foreground persona '" + remembered + "'"]);
+      this.foreground = anonymousForeground();
+      return { ok: true };
+    }
+    if (!trusted) {
+      const packaged = loadPackagedLeadPersona();
+      if (!packaged) {
+        this.warnRememberedInvalid(ctx, remembered, ["Packaged lead persona is unavailable"]);
+        this.foreground = anonymousForeground();
+        return { ok: true };
+      }
+      this.foreground = { handle: packaged.slug, role: packaged.role, persona: packaged };
+      return { ok: true };
+    }
+    const result = resolveAgentResult(ctx.cwd, remembered);
+    if (result.ok) {
+      const persona = result.persona;
+      this.foreground = { handle: persona.slug, role: persona.role, persona };
+      return { ok: true };
+    }
+    this.warnRememberedInvalid(ctx, remembered, [...result.errors]);
+    this.foreground = anonymousForeground();
+    return { ok: true };
+  }
+
+  private resolveExplicitLead(ctx: ExtensionContext, trusted: boolean): { ok: boolean } {
+    const slug = "lead";
+    if (!trusted) {
+      const packaged = loadPackagedLeadPersona();
+      if (!packaged) {
+        this.writeStderr("pi-team: packaged lead persona is unavailable.\n");
+        process.exitCode = 1;
+        ctx.shutdown?.();
+        return { ok: false };
+      }
+      this.foreground = { handle: packaged.slug, role: packaged.role, persona: packaged };
+      this.recordPersonaSlug(ctx, slug);
+      return { ok: true };
+    }
+    const result = resolveAgentResult(ctx.cwd, slug);
+    if (result.ok) {
+      const persona = result.persona;
+      this.foreground = { handle: persona.slug, role: persona.role, persona };
+      this.recordPersonaSlug(ctx, slug);
+      return { ok: true };
+    }
+    if (result.reason === "not_found") {
+      const packaged = loadPackagedLeadPersona();
+      if (!packaged) {
+        this.writeStderr("pi-team: packaged lead persona is unavailable.\n");
+        process.exitCode = 1;
+        ctx.shutdown?.();
+        return { ok: false };
+      }
+      this.foreground = { handle: packaged.slug, role: packaged.role, persona: packaged };
+      this.recordPersonaSlug(ctx, slug);
+      return { ok: true };
+    }
+    this.writeStderr(`Invalid lead persona in ${ctx.cwd}: ${result.errors.join("; ")}\n`);
+    process.exitCode = 1;
+    ctx.shutdown?.();
+    return { ok: false };
+  }
+
+  private warnRememberedInvalid(ctx: ExtensionContext, slug: string, errors: readonly string[]): void {
+    const detail = errors.length > 0 ? ` (${errors.join("; ")})` : "";
+    const message = `Persisted lead persona "@${slug}" is unavailable${detail}; running without persona.`;
+    if (ctx.hasUI) {
+      ctx.ui.notify?.(message, "warning");
+    } else {
+      this.writeStderr(`pi-team: ${message}\n`);
+    }
+  }
+
+  private recordPersonaSlug(ctx: ExtensionContext, slug: string): void {
+    try {
+      const sessionFile = ctx.sessionManager.getSessionFile?.();
+      if (!sessionFile) return;
+      const branchEntries = ctx.sessionManager.getBranch?.() as
+        | readonly { readonly type?: unknown; readonly customType?: unknown; readonly data?: unknown }[]
+        | undefined;
+      const latest = readRememberedPersonaSlug(branchEntries);
+      if (latest === slug) return;
+      this.pi.appendEntry(TEAM_PERSONA_ENTRY_TYPE, { slug });
+    } catch {
+      // Best-effort session memory; a failed record must not fail the launch.
+    }
   }
 
   private reconcileManagedSkills(ctx: ExtensionContext): void {
     try {
-      const result = this.reconcileSkillsFn({
+      this.reconcileSkillsFn({
         cwd: ctx.cwd,
         trusted: ctx.isProjectTrusted(),
         warn: (message) => this.writeStderr(`${message}\n`),
       });
-      this.materializedSkillPaths = result.results
-        .filter((entry) => entry.outcome === "created")
-        .map((entry) => join(result.skillsRoot, entry.skill));
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       this.writeStderr(`pi-team: project skill reconciliation failed: ${detail}\n`);
@@ -167,6 +333,7 @@ export class TeamRuntimeController {
     try {
       const hub = await this.startHubFn({
         projectDir: ctx.cwd,
+        foreground: this.foreground,
         getMainSessionLineage: () => ({
           sessionFile: ctx.sessionManager.getSessionFile?.(),
           sessionDir: ctx.sessionManager.getSessionDir?.(),
@@ -272,9 +439,11 @@ export class TeamRuntimeController {
 
   onResourcesDiscover(ctx: ExtensionContext): ResourcesDiscoverResult | undefined {
     if (!this.isWorkerMode) {
-      return this.materializedSkillPaths.length > 0
-        ? { skillPaths: [...this.materializedSkillPaths] }
-        : undefined;
+      const personaSkills = this.foreground.persona?.skillsDir;
+      if (personaSkills && ctx.isProjectTrusted()) {
+        return { skillPaths: [personaSkills] };
+      }
+      return undefined;
     }
     if (this.workerStartupFailed) return undefined;
     if (!ctx.isProjectTrusted()) return undefined;
@@ -304,6 +473,26 @@ export class TeamRuntimeController {
 
     if (!this.isWorkerMode) {
       this.hub?.setMainActivity("working");
+      const persona = this.foreground.persona;
+      if (persona) {
+        const contextFiles = event.systemPromptOptions.contextFiles;
+        const targetPath = persona.agentsFile;
+        if (!contextFiles.some((file) => file.path === targetPath)) {
+          if (targetPath === PACKAGED_LEAD_LABEL) {
+            contextFiles.push({ path: targetPath, content: persona.body });
+          } else {
+            try {
+              const rawContent = readFileSync(targetPath, "utf8");
+              const parsed = parseAndValidateAgentFrontmatter(rawContent);
+              if (parsed.ok) {
+                contextFiles.push({ path: targetPath, content: parsed.body });
+              }
+            } catch {
+              // A project persona that disappears mid-session is skipped; resume re-resolves it.
+            }
+          }
+        }
+      }
       return;
     }
 
@@ -339,7 +528,7 @@ export class TeamRuntimeController {
       return this.workerClient.getPendingNudges();
     }
     if (!this.hub) return undefined;
-    return this.hub.conversations.getPendingNudges(RESERVED_MAIN_HANDLE);
+    return this.hub.conversations.getPendingNudges(this.hub.foregroundHandle);
   }
 
   private async acknowledgeNudges(items: readonly PendingNudgeItem[]): Promise<void> {
@@ -349,7 +538,7 @@ export class TeamRuntimeController {
       return;
     }
     this.hub?.conversations.ackNotified(
-      RESERVED_MAIN_HANDLE,
+      this.hub?.foregroundHandle ?? this.foreground.handle,
       items.map((item) => ({
         conversation: item.conversation,
         latestMessageId: item.latestMessageId,

@@ -9,7 +9,7 @@ import {
   type MessageCreatedEvent,
   type TeamSessionRole,
 } from "./mcp.ts";
-import { RESERVED_MAIN_HANDLE } from "./roster.ts";
+import { type ForegroundIdentity, anonymousForeground } from "./roster.ts";
 import { type MainSessionLineage, WorkerManager, type WorkerManagerOptions } from "./workers.ts";
 
 export type HubSseEvent =
@@ -25,6 +25,7 @@ type HubSession = {
 
 export type StartTeamHubOptions = {
   readonly projectDir: string;
+  readonly foreground?: ForegroundIdentity;
   readonly getMainSessionLineage?: () => MainSessionLineage;
   readonly onMainMessage?: (event: MessageCreatedEvent) => void;
   readonly onStateChange?: () => void;
@@ -47,6 +48,8 @@ export type TeamHubInstance = {
   readonly baseUrl: string;
   readonly token: string;
   readonly mainSessionId: string;
+  readonly foreground: ForegroundIdentity;
+  readonly foregroundHandle: string;
   readonly conversations: ConversationStore;
   readonly workers: WorkerManager;
   readonly setMainActivity: (activity: AgentActivity) => void;
@@ -105,12 +108,14 @@ export async function startTeamHub(options: StartTeamHubOptions): Promise<TeamHu
   const token = randomBytes(32).toString("hex");
   const mainSessionId = randomUUID();
   const conversations = new ConversationStore();
+  const foreground = options.foreground ?? anonymousForeground();
+  const foregroundHandle = foreground.handle;
   const sessions = new Map<string, HubSession>([
     [
       mainSessionId,
       {
         sessionId: mainSessionId,
-        handle: RESERVED_MAIN_HANDLE,
+        handle: foregroundHandle,
         role: "main",
       },
     ],
@@ -152,9 +157,9 @@ export async function startTeamHub(options: StartTeamHubOptions): Promise<TeamHu
   const listLiveAgents = (): ReadonlyMap<string, LiveAgentSnapshot> => {
     const map = new Map<string, LiveAgentSnapshot>([
       [
-        RESERVED_MAIN_HANDLE,
+        foregroundHandle,
         {
-          handle: RESERVED_MAIN_HANDLE,
+          handle: foregroundHandle,
           role: "main",
           activity: mainActivity,
         },
@@ -170,7 +175,7 @@ export async function startTeamHub(options: StartTeamHubOptions): Promise<TeamHu
     options.onStateChange?.();
     for (const participant of event.participants) {
       if (participant === event.sender) continue;
-      if (participant === RESERVED_MAIN_HANDLE) {
+      if (participant === foregroundHandle) {
         options.onMainMessage?.(event);
         continue;
       }
@@ -221,6 +226,7 @@ export async function startTeamHub(options: StartTeamHubOptions): Promise<TeamHu
           session.role,
           {
             projectDir: options.projectDir,
+            foreground,
             conversations,
             resolveCaller: () => {
               const current = sessions.get(session.sessionId);
@@ -333,6 +339,8 @@ export async function startTeamHub(options: StartTeamHubOptions): Promise<TeamHu
     baseUrl: getBaseUrl(),
     token,
     mainSessionId,
+    foreground,
+    foregroundHandle,
     conversations,
     workers,
     setMainActivity: (activity) => {

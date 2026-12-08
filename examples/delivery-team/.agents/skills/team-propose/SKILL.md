@@ -35,4 +35,4 @@ Creates one validated OpenSpec change per specialist needed to deliver a custome
 
 4. **Present the Delivery Plan**
    - Output a summary table: `Change ID | Owner | Depends On | Validation Status`.
-   - Remind the user that no application code has been modified and that `/skill:team-tasking` is ready whenever they want `@main` to spawn the specialists and assign the changes.
+   - Remind the user that no application code has been modified and that `/skill:team-tasking` is ready whenever they want `@lead` to spawn the specialists and assign the changes.

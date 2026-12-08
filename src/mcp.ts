@@ -7,9 +7,14 @@ import type { ConversationStore } from "./conversations.ts";
 import type { AgentThinkingLevel } from "./frontmatter.ts";
 import {
   type AgentPersona,
+  type ForegroundIdentity,
+  foregroundAliases,
+  isCoordinatorAlias,
+  anonymousForeground,
   discoverAgentSkillSummaries,
-  RESERVED_MAIN_HANDLE,
+  isForegroundPersonaSlug,
   resolveAgentResult,
+  resolveHandle,
   scanTeamRoster,
 } from "./roster.ts";
 
@@ -45,6 +50,7 @@ export type MessageCreatedEvent = {
 
 export type TeamMcpDeps = {
   readonly projectDir: string;
+  readonly foreground?: ForegroundIdentity;
   readonly conversations: ConversationStore;
   readonly resolveCaller: () => TeamMcpCaller | undefined;
   readonly listLiveAgents: () => ReadonlyMap<string, LiveAgentSnapshot>;
@@ -52,8 +58,6 @@ export type TeamMcpDeps = {
   readonly despawnWorker: (handle: string) => Promise<void>;
   readonly onMessageCreated: (event: MessageCreatedEvent) => void;
 };
-
-const MAIN_ROLE_DESCRIPTION = "Main foreground Pi coordinator session.";
 
 function formatErrorResult(message: string): CallToolResult {
   return {
@@ -82,8 +86,13 @@ function registerMcpTool<TSchema extends z.ZodTypeAny>(
 }
 
 export function createTeamMcpServer(serverRole: TeamSessionRole, deps: TeamMcpDeps): McpServer {
+  const foreground = deps.foreground ?? anonymousForeground();
+  const foregroundHandle = foreground.handle;
+  const aliasList = foregroundAliases(foregroundHandle)
+    .map((handle) => `@${handle}`)
+    .join(", ");
   const server = new McpServer(
-    { name: "pi-team", version: "0.2.0" },
+    { name: "pi-team", version: "0.3.0" },
     {
       instructions:
         "Unified team catalog, specialist worker spawning, and lean async messaging for Pi. " +
@@ -108,7 +117,7 @@ export function createTeamMcpServer(serverRole: TeamSessionRole, deps: TeamMcpDe
     "list_agents",
     {
       description:
-        "List @main and every valid specialist in ./.agents/ with { slug, name, role, skills, metadata, status, activity?, is_self } and frontmatter diagnostics.",
+        "List foreground session and every valid specialist in ./.agents/ with { slug, name, role, skills, metadata, status, activity?, is_self, launch? } and frontmatter diagnostics.",
       inputSchema: z.object({}).strict(),
       annotations: { readOnlyHint: true },
     },
@@ -117,32 +126,40 @@ export function createTeamMcpServer(serverRole: TeamSessionRole, deps: TeamMcpDe
         const caller = requireCaller();
         const live = deps.listLiveAgents();
         const scan = scanTeamRoster(deps.projectDir);
-        const mainLive = live.get(RESERVED_MAIN_HANDLE);
+        const foregroundLive = live.get(foregroundHandle);
+        const foregroundSkills = foreground.persona?.skillsDir
+          ? discoverAgentSkillSummaries(foreground.persona.skillsDir).map((s) => s.name)
+          : ([] as string[]);
+
+        const foregroundEntry = {
+          slug: foregroundHandle,
+          name: foreground.persona?.name ?? foregroundHandle,
+          role: foreground.role,
+          skills: foregroundSkills,
+          metadata: foreground.persona?.metadata ?? {},
+          status: "online" as const,
+          activity: foregroundLive?.activity ?? ("idle" as const),
+          is_self: caller.handle === foregroundHandle,
+          ...(isForegroundPersonaSlug(foregroundHandle) ? { launch: "foreground" as const } : {}),
+        };
 
         const agents = [
-          {
-            slug: RESERVED_MAIN_HANDLE,
-            name: RESERVED_MAIN_HANDLE,
-            role: MAIN_ROLE_DESCRIPTION,
-            skills: [] as string[],
-            metadata: {},
-            status: "online" as const,
-            activity: mainLive?.activity ?? ("idle" as const),
-            is_self: caller.handle === RESERVED_MAIN_HANDLE,
-          },
-          ...scan.agents.map((agent) => {
-            const workerLive = live.get(agent.slug);
-            return {
-              slug: agent.slug,
-              name: agent.name,
-              role: agent.role,
-              skills: agent.skills.map((skill) => skill.name),
-              metadata: agent.metadata,
-              status: workerLive ? ("online" as const) : ("not_spawned" as const),
-              ...(workerLive ? { activity: workerLive.activity } : {}),
-              is_self: caller.handle === agent.slug,
-            };
-          }),
+          foregroundEntry,
+          ...scan.agents
+            .filter((agent) => agent.slug !== foregroundHandle && !isCoordinatorAlias(agent.slug))
+            .map((agent) => {
+              const workerLive = live.get(agent.slug);
+              return {
+                slug: agent.slug,
+                name: agent.name,
+                role: agent.role,
+                skills: agent.skills.map((skill) => skill.name),
+                metadata: agent.metadata,
+                status: workerLive ? ("online" as const) : ("not_spawned" as const),
+                ...(workerLive ? { activity: workerLive.activity } : {}),
+                is_self: caller.handle === agent.slug,
+              };
+            }),
         ];
 
         const diagnostics = scan.diagnostics.map((item) => ({
@@ -157,11 +174,15 @@ export function createTeamMcpServer(serverRole: TeamSessionRole, deps: TeamMcpDe
           if (meta.model) metaParts.push(`model=${meta.model}`);
           if (meta.thinking) metaParts.push(`thinking=${meta.thinking}`);
           const metaSuffix = metaParts.length > 0 ? ` [${metaParts.join(", ")}]` : "";
+          const isForegroundRow = agent.slug === foregroundHandle;
+          const launchSuffix =
+            (agent as { launch?: string }).launch === "foreground" ? " [launch: foreground]" : "";
+          const aliasSuffix = isForegroundRow ? ` (also reachable as ${aliasList})` : "";
           const skillsSuffix =
-            agent.slug === RESERVED_MAIN_HANDLE
+            isForegroundRow && agent.skills.length === 0
               ? ""
               : ` | skills: ${agent.skills.length > 0 ? agent.skills.join(", ") : "none"}`;
-          return `@${agent.slug} (${stateText})${agent.is_self ? " [you]" : ""}${metaSuffix}: ${agent.role}${skillsSuffix}`;
+          return `@${agent.slug} (${stateText})${agent.is_self ? " [you]" : ""}${launchSuffix}${metaSuffix}: ${agent.role}${aliasSuffix}${skillsSuffix}`;
         });
 
         if (diagnostics.length > 0) {
@@ -193,33 +214,44 @@ export function createTeamMcpServer(serverRole: TeamSessionRole, deps: TeamMcpDe
       description:
         "Return one agent's header metadata, live status, and skill summaries ({ slug, name, role, metadata, status, activity?, is_self, skills }) without exposing its AGENTS.md prompt body.",
       inputSchema: z.object({
-        slug: z.string().min(1).describe("Agent slug under ./.agents/<slug>/ (or 'main')."),
+        slug: z
+          .string()
+          .min(1)
+          .describe("Agent slug under ./.agents/<slug>/ (or 'main' / 'lead' for the foreground session)."),
       }),
       annotations: { readOnlyHint: true },
     },
     async ({ slug }) => {
       try {
         const caller = requireCaller();
-        const target = slug.trim().replace(/^@/, "");
+        const target = resolveHandle(foregroundHandle, slug);
         const live = deps.listLiveAgents();
 
-        if (target === RESERVED_MAIN_HANDLE) {
-          const mainLive = live.get(RESERVED_MAIN_HANDLE);
+        if (target === foregroundHandle) {
+          const foregroundLive = live.get(foregroundHandle);
+          const skills = foreground.persona?.skillsDir
+            ? discoverAgentSkillSummaries(foreground.persona.skillsDir).map((skill) => ({
+                name: skill.name,
+                description: skill.description,
+              }))
+            : ([] as { name: string; description: string }[]);
           const profile = {
-            slug: RESERVED_MAIN_HANDLE,
-            name: RESERVED_MAIN_HANDLE,
-            role: MAIN_ROLE_DESCRIPTION,
-            metadata: {},
+            slug: foregroundHandle,
+            name: foreground.persona?.name ?? foregroundHandle,
+            role: foreground.role,
+            metadata: foreground.persona?.metadata ?? {},
             status: "online" as const,
-            activity: mainLive?.activity ?? ("idle" as const),
-            is_self: caller.handle === RESERVED_MAIN_HANDLE,
-            skills: [] as { name: string; description: string }[],
+            activity: foregroundLive?.activity ?? ("idle" as const),
+            is_self: caller.handle === foregroundHandle,
+            skills,
+            ...(isForegroundPersonaSlug(foregroundHandle) ? { launch: "foreground" as const } : {}),
           };
+          const aliasNote = `\nAlso reachable as ${aliasList}`;
           return {
             content: [
               {
                 type: "text",
-                text: `@main (online/${profile.activity})${profile.is_self ? " [you]" : ""}\nRole: ${profile.role}`,
+                text: `@${foregroundHandle} (online/${profile.activity})${profile.is_self ? " [you]" : ""}\nRole: ${profile.role}${aliasNote}`,
               },
             ],
             structuredContent: profile,
@@ -286,10 +318,15 @@ export function createTeamMcpServer(serverRole: TeamSessionRole, deps: TeamMcpDe
         try {
           const caller = requireCaller();
           if (caller.role !== "main") {
-            return formatErrorResult("Only @main may spawn agents.");
+            return formatErrorResult(`Only @${foregroundHandle} may spawn agents.`);
           }
 
           const target = slug.trim().replace(/^@/, "");
+          if (isForegroundPersonaSlug(target)) {
+            return formatErrorResult(
+              `Agent "@${target}" is a foreground persona. Start it with pi --lead instead of spawn_agent.`,
+            );
+          }
           const resolved = resolveAgentResult(deps.projectDir, target);
           if (!resolved.ok) {
             return formatErrorResult(resolved.errors.join("; "));
@@ -341,12 +378,12 @@ export function createTeamMcpServer(serverRole: TeamSessionRole, deps: TeamMcpDe
         try {
           const caller = requireCaller();
           if (caller.role !== "main") {
-            return formatErrorResult("Only @main may despawn agents.");
+            return formatErrorResult(`Only @${foregroundHandle} may despawn agents.`);
           }
 
-          const target = handle.trim().replace(/^@/, "");
-          if (target === RESERVED_MAIN_HANDLE) {
-            return formatErrorResult("Cannot despawn @main (the main Pi session).");
+          const target = resolveHandle(foregroundHandle, handle);
+          if (target === foregroundHandle) {
+            return formatErrorResult(`Cannot despawn @${target} (the foreground Pi session).`);
           }
           if (!deps.listLiveAgents().has(target)) {
             return formatErrorResult(`Agent "@${target}" is not currently spawned.`);
@@ -372,12 +409,12 @@ export function createTeamMcpServer(serverRole: TeamSessionRole, deps: TeamMcpDe
     "send_message",
     {
       description:
-        "Asynchronously send a message to one or more live agents (@main or spawned specialists), auto-creating or continuing a conversation. Do not send empty acknowledgment replies.",
+        "Asynchronously send a message to one or more live agents (@lead or spawned specialists), auto-creating or continuing a conversation. Do not send empty acknowledgment replies.",
       inputSchema: z.object({
         to: z
           .array(z.string().min(1))
           .min(1)
-          .describe("Recipient handle(s) currently online (e.g. ['backend'] or ['main'])."),
+          .describe("Recipient handle(s) currently online (e.g. ['backend'] or ['lead'])."),
         body: z.string().min(1).describe("Message content."),
         topic: z
           .string()
@@ -390,7 +427,9 @@ export function createTeamMcpServer(serverRole: TeamSessionRole, deps: TeamMcpDe
       try {
         const caller = requireCaller();
         const live = deps.listLiveAgents();
-        const normalizedTargets = [...new Set(to.map((h) => h.trim().replace(/^@/, "")).filter(Boolean))];
+        const normalizedTargets = [
+          ...new Set(to.map((h) => resolveHandle(foregroundHandle, h)).filter(Boolean)),
+        ];
         if (normalizedTargets.length === 0) {
           return formatErrorResult("At least one recipient handle is required.");
         }

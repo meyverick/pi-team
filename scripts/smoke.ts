@@ -14,6 +14,10 @@
  *    wakes autonomously, reads `#apply-plan` via `mcp__team__read_messages`, and replies
  *    -> idle `@main` wakes autonomously, reads the reply, and calls `mcp__team__despawn_agent("backend")`.
  * 5. Both sessions shut down cleanly with exit code 0 and zero lingering child processes.
+ * 6. A `pi --lead` launch runs as `@lead` (persona identity in the system prompt,
+ *    `list_agents` showing `lead` online/self with a foreground annotation, and a
+ *    materialized `./.agents/lead/` with a marker), and a resume without the flag
+ *    restores the persona from session memory.
  */
 import { spawn } from "node:child_process";
 import {
@@ -84,6 +88,9 @@ writeFileSync(
 
 let mainStep = 0;
 let workerStep = 0;
+let leadPhase = false;
+let leadStep = 0;
+let resumePhase = false;
 const mainSystems: string[] = [];
 const workerSystems: string[] = [];
 const mainDeclaredTools = new Set<string>();
@@ -224,7 +231,29 @@ const server = Bun.serve({
       return buildSseTextResponse(model, "WORKER_TURN_COMPLETE");
     }
 
-    // Default: stub-main
+    // Default: stub-main (+ lead/resume phases share the stub-main model)
+    if (leadPhase && !resumePhase) {
+      mainSystems.push(systemText);
+      for (const t of body.tools ?? []) {
+        if (t.function?.name) mainDeclaredTools.add(t.function.name);
+      }
+      mainToolOutputs.push(...toolTexts);
+      mainMessageTexts.push(...allTexts);
+      if (leadStep === 0) {
+        leadStep = 1;
+        return buildSseToolCallsResponse(model, [
+          { id: "call_lead_list", name: "mcp__team__list_agents", args: {} },
+        ]);
+      }
+      leadStep = 2;
+      return buildSseTextResponse(model, "LEAD_TURN_COMPLETE");
+    }
+    if (resumePhase) {
+      mainSystems.push(systemText);
+      mainToolOutputs.push(...toolTexts);
+      mainMessageTexts.push(...allTexts);
+      return buildSseTextResponse(model, "RESUME_TURN_COMPLETE");
+    }
     mainSystems.push(systemText);
     for (const t of body.tools ?? []) {
       if (t.function?.name) mainDeclaredTools.add(t.function.name);
@@ -409,24 +438,25 @@ async function main(): Promise<number> {
     return 1;
   }
 
-  // 1. Verify Main system prompt: global + workspace + shared skill + materialized coordinator suite, NO backend persona/skill
+  // 1. Verify Main system prompt: global + workspace + shared skill, NO coordinator skills or backend persona/skill
   const mainSys = mainSystems[0] ?? "";
-  const requiredMainPrompt = [
-    "GLOBAL_TEAM_SMOKE_RULE",
-    "WORKSPACE_TEAM_SMOKE_RULE",
-    "shared-skill",
-    "team-coordination",
-    "team-authoring",
-    "team-staffing",
-    "team-tasking",
-  ];
+  const requiredMainPrompt = ["GLOBAL_TEAM_SMOKE_RULE", "WORKSPACE_TEAM_SMOKE_RULE", "shared-skill"];
   const missingMainPrompt = requiredMainPrompt.filter((entry) => !mainSys.includes(entry));
   if (missingMainPrompt.length > 0) {
     console.error(`smoke: main session missing prompt entries: ${missingMainPrompt.join(", ")}`);
     return 1;
   }
-  if (!existsSync(join(project, ".agents", "skills", "team-tasking", "SKILL.md"))) {
-    console.error("smoke: coordinator suite was not materialized into ./.agents/skills/");
+  const leakedCoordinatorSkills = ["team-authoring", "team-staffing", "team-tasking"].filter((name) =>
+    mainSys.includes(name),
+  );
+  if (leakedCoordinatorSkills.length > 0) {
+    console.error(
+      `smoke: main session unexpectedly discovered lead-only skills: ${leakedCoordinatorSkills.join(", ")}`,
+    );
+    return 1;
+  }
+  if (!existsSync(join(project, ".agents", "lead", "skills", "team-tasking", "SKILL.md"))) {
+    console.error("smoke: coordinator skills were not materialized inside ./.agents/lead/");
     return 1;
   }
   if (mainSys.includes("BACKEND_AGENT_SMOKE_RULE") || mainSys.includes("db-migrate")) {
@@ -545,8 +575,134 @@ async function main(): Promise<number> {
     return 1;
   }
 
+  // 6. Lead launch as @lead plus resume-without-flag restoring the persona.
+  async function runPiOnce(args: string[], prompt: string, settledGuard: () => boolean): Promise<number> {
+    const child = spawn("pi", args, {
+      cwd: project,
+      env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stderr = "";
+    let remainder = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      remainder += chunk;
+      let idx = remainder.indexOf("\n");
+      while (idx !== -1) {
+        const line = remainder.slice(0, idx).trim();
+        remainder = remainder.slice(idx + 1);
+        if (line.startsWith("{")) {
+          try {
+            const ev = JSON.parse(line) as { type?: string };
+            if (ev.type === "agent_settled" && settledGuard()) child.stdin.end();
+          } catch {
+            // Ignore non-JSON lines.
+          }
+        }
+        idx = remainder.indexOf("\n");
+      }
+    });
+    child.stdin.write(`${JSON.stringify({ id: "lead-1", type: "prompt", message: prompt })}\n`);
+    return new Promise<number>((resolve) => {
+      const timer = setTimeout(() => {
+        console.error(`smoke: lead phase timed out\n${stderr}`);
+        child.kill("SIGKILL");
+        resolve(1);
+      }, 45_000);
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        if ((code ?? 1) !== 0) console.error(`smoke: lead pi exited ${code}\n${stderr}`);
+        resolve(code ?? 1);
+      });
+    });
+  }
+
+  const filesBeforeLead = new Set(readdirSync(sessionDir).filter((f) => f.endsWith(".jsonl")));
+  leadPhase = true;
+  const leadExit = await runPiOnce(
+    [
+      "--lead",
+      "--mode",
+      "rpc",
+      "--model",
+      "stub/stub-main",
+      "--extension",
+      TEAM_PACKAGE_DIR,
+      "--session-dir",
+      sessionDir,
+      "--approve",
+    ],
+    "Hello lead.",
+    () => leadStep === 2,
+  );
+  if (leadExit !== 0 || leadStep !== 2) {
+    console.error(`smoke: --lead launch failed (exit=${leadExit}, leadStep=${leadStep})`);
+    return 1;
+  }
+  if (!mainSystems.some((s) => s.includes("Team Lead"))) {
+    console.error("smoke: --lead session system prompt is missing the lead persona identity");
+    return 1;
+  }
+  const leadSys = mainSystems.find((s) => s.includes("Team Lead")) ?? "";
+  const missingLeadSkills = ["team-authoring", "team-staffing", "team-tasking"].filter(
+    (name) => !leadSys.includes(name),
+  );
+  if (missingLeadSkills.length > 0) {
+    console.error(`smoke: --lead session missing coordinator skills: ${missingLeadSkills.join(", ")}`);
+    return 1;
+  }
+  if (!mainToolOutputs.some((t) => t.includes("@lead") && t.includes("foreground"))) {
+    console.error("smoke: list_agents did not show lead online/self with a foreground annotation");
+    return 1;
+  }
+  if (
+    !existsSync(join(project, ".agents", "lead", "AGENTS.md")) ||
+    !existsSync(join(project, ".agents", "lead", ".pi-team-managed.json"))
+  ) {
+    console.error("smoke: ./.agents/lead/ was not materialized with a marker");
+    return 1;
+  }
+  const leadFiles = readdirSync(sessionDir)
+    .filter((f) => f.endsWith(".jsonl") && !filesBeforeLead.has(f))
+    .map((f) => join(sessionDir, f));
+  if (leadFiles.length !== 1) {
+    console.error(`smoke: expected 1 lead session file, got ${leadFiles.length}`);
+    return 1;
+  }
+  resumePhase = true;
+  const systemsBeforeResume = mainSystems.length;
+  const resumeExit = await runPiOnce(
+    [
+      "--mode",
+      "rpc",
+      "--model",
+      "stub/stub-main",
+      "--extension",
+      TEAM_PACKAGE_DIR,
+      "--session-dir",
+      sessionDir,
+      "--approve",
+      "--session",
+      leadFiles[0] as string,
+    ],
+    "Continue.",
+    () => true,
+  );
+  if (resumeExit !== 0) {
+    console.error(`smoke: resume without --lead failed (exit=${resumeExit})`);
+    return 1;
+  }
+  if (!mainSystems.slice(systemsBeforeResume).some((s) => s.includes("Team Lead"))) {
+    console.error("smoke: resumed session did not restore the lead persona");
+    return 1;
+  }
+
   console.log(
-    "smoke: ok (classic pi hub, metadata model+thinking forwarding, role-scoped tools, stacked stripped worker AGENTS.md + skills, linked parentSession, async 2-way MCP wakeup, clean despawn)",
+    "smoke: ok (classic pi hub, metadata model+thinking forwarding, role-scoped tools, stacked stripped worker AGENTS.md + skills, linked parentSession, async 2-way MCP wakeup, clean despawn, --lead launch + resume)",
   );
   return 0;
 }
